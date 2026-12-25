@@ -51,3 +51,25 @@ use `docs --recursive` for sidebar behavior. In particular, check local script
 responses and the external Tailwind, font, and highlight theme requests before
 changing routes or HMR settings. An HTTP asset check cannot prove that the UI
 renders or that external services are available.
+
+## Capture a screenshot
+
+```bash
+bun run screenshot                              # docs/demo.md, 1200x1600, light
+bun run screenshot --dark --size 390x844        # narrow viewport, dark theme
+bun run screenshot docs --recursive --full      # sidebar, whole document
+bun run screenshot --out /tmp/lmv.png
+```
+
+The script starts lmv from source on a free port, drives headless Chrome over
+the DevTools protocol, waits until the document and its mermaid diagrams have
+rendered and fonts have loaded, writes a PNG, prints its path, and stops both
+processes. With several files it opens the first one; your saved last document
+is neither used nor changed. Arguments it
+does not recognise are passed to lmv as inputs and options. Set `CHROME_BIN`
+when Chrome is not in a standard location. On failure it retains the server
+log and prints its path.
+
+Do not screenshot lmv with Chrome's `--virtual-time-budget` flag. The page
+keeps the `/api/watch` event stream open, virtual time does not advance while
+a request is pending, and Chrome hangs until it is killed.

@@ -9,6 +9,11 @@ Browser checks: run `bun run dev docs/demo.md --no-open` (`docs/demo.md`
 exercises every markdown feature) or `bun run dev docs --recursive --no-open`
 when multiple files are needed, then open the printed URL.
 
+To look at the result without a browser session, run `bun run screenshot`
+(`--dark`, `--size 390x844`, `--full`; inputs default to `docs/demo.md`). It
+prints a PNG path in a few seconds. Never pass Chrome
+`--virtual-time-budget` against lmv: see `docs/agents/runtime-debugging.md`.
+
 ## CLI parsing and help
 
 - Path: `src/cli-args.ts` (`parseCliArgs`) → `src/cli.ts` (help, startup)
