@@ -12,7 +12,8 @@ import { join, resolve } from "node:path";
 const USAGE = `Usage: bun run screenshot [inputs and lmv options...] [options]
 
 Starts lmv from source on a free port, captures the rendered document in
-headless Chrome, and prints the PNG path. Inputs default to docs/demo.md.
+headless Chrome, and prints the PNG path. Inputs default to docs/demo.md. With
+several files, the first one is opened.
 
 Options:
   --out <path>   PNG path (default: a new file under the system temp dir)
@@ -84,7 +85,26 @@ async function findChrome(): Promise<string> {
 	throw new Error("Chrome not found. Set CHROME_BIN to its executable.");
 }
 
-/** Retry `attempt` until it returns a value; `check` may throw to stop early. */
+/** Reject if `work` is still pending after `ms`. */
+async function within<T>(ms: number, what: string, work: Promise<T>) {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<never>((_, reject) => {
+		timer = setTimeout(
+			() => reject(new Error(`Timed out waiting for ${what}`)),
+			ms,
+		);
+	});
+	try {
+		return await Promise.race([work, expired]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * Retry `attempt` until it returns a value; `check` may throw to stop early.
+ * A pending attempt is abandoned at the deadline.
+ */
 async function poll<T>(
 	what: string,
 	attempt: () => Promise<T | undefined>,
@@ -93,7 +113,9 @@ async function poll<T>(
 	const deadline = Date.now() + DEADLINE_MS;
 	while (Date.now() < deadline) {
 		check();
-		const value = await attempt().catch(() => undefined);
+		const value = await within(deadline - Date.now(), what, attempt()).catch(
+			() => undefined,
+		);
 		if (value !== undefined) return value;
 		await Bun.sleep(50);
 	}
@@ -123,16 +145,29 @@ function connect(webSocketUrl: string) {
 		socket.addEventListener("error", () =>
 			rejectOpen(new Error("DevTools connection failed")),
 		);
+		socket.addEventListener("close", () => {
+			const error = new Error("DevTools connection closed");
+			rejectOpen(error);
+			for (const reject of failed.values()) reject(error);
+			pending.clear();
+			failed.clear();
+		});
 	});
 	return {
 		async send(method: string, params: Record<string, unknown> = {}) {
-			await opened;
+			await within(DEADLINE_MS, "the DevTools connection", opened);
+			if (socket.readyState !== WebSocket.OPEN) {
+				throw new Error("DevTools connection closed");
+			}
 			const id = ++nextId;
-			return new Promise<Record<string, unknown>>((resolveSend, rejectSend) => {
-				pending.set(id, resolveSend);
-				failed.set(id, rejectSend);
-				socket.send(JSON.stringify({ id, method, params }));
-			});
+			const reply = new Promise<Record<string, unknown>>(
+				(resolveSend, rejectSend) => {
+					pending.set(id, resolveSend);
+					failed.set(id, rejectSend);
+					socket.send(JSON.stringify({ id, method, params }));
+				},
+			);
+			return within(DEADLINE_MS, method, reply);
 		},
 		close: () => socket.close(),
 	};
@@ -164,7 +199,12 @@ const server = Bun.spawn({
 		"--port",
 		String(new URL(origin).port),
 	],
-	env: { ...process.env, NODE_ENV: "development" },
+	// Private state, so a capture neither reads nor replaces the last document.
+	env: {
+		...process.env,
+		NODE_ENV: "development",
+		XDG_DATA_HOME: join(workdir, "data"),
+	},
 	stdout: Bun.file(serverLog),
 	stderr: Bun.file(serverLog),
 });
@@ -183,6 +223,41 @@ const browser = Bun.spawn({
 	stdout: "ignore",
 	stderr: "ignore",
 });
+
+function checkBrowser() {
+	const status = browser.exitCode ?? browser.signalCode;
+	if (status !== null) throw new Error(`Chrome exited early (${status})`);
+}
+
+/**
+ * With several files the viewer opens only a last document, so make the first
+ * file the last document.
+ */
+async function selectFirstFile() {
+	const signal = AbortSignal.timeout(DEADLINE_MS);
+	const response = await fetch(`${origin}/api/files`, { signal });
+	const body: unknown = await response.json();
+	const files =
+		typeof body === "object" && body !== null && "files" in body
+			? body.files
+			: undefined;
+	const first: unknown = Array.isArray(files) ? files[0] : undefined;
+	if (
+		typeof first !== "object" ||
+		first === null ||
+		!("path" in first) ||
+		typeof first.path !== "string"
+	) {
+		throw new Error("lmv found no markdown files to capture");
+	}
+	const saved = await fetch(`${origin}/api/last-document`, {
+		method: "PUT",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ path: first.path }),
+		signal,
+	});
+	if (!saved.ok) throw new Error(`Could not select ${first.path}`);
+}
 
 let passed = false;
 try {
@@ -203,30 +278,39 @@ try {
 			}
 		},
 	);
-	const debugPort = await poll("Chrome's DevTools port", async () => {
-		const file = Bun.file(join(profile, "DevToolsActivePort"));
-		if (!(await file.exists())) return undefined;
-		const port = Number((await file.text()).split("\n")[0]);
-		return Number.isInteger(port) && port > 0 ? port : undefined;
-	});
-	const pageSocketUrl = await poll("a Chrome page", async () => {
-		const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-		const targets: unknown = await response.json();
-		if (!Array.isArray(targets)) return undefined;
-		for (const target of targets) {
-			if (
-				typeof target === "object" &&
-				target !== null &&
-				"type" in target &&
-				target.type === "page" &&
-				"webSocketDebuggerUrl" in target &&
-				typeof target.webSocketDebuggerUrl === "string"
-			) {
-				return target.webSocketDebuggerUrl;
+	await selectFirstFile();
+	const debugPort = await poll(
+		"Chrome's DevTools port",
+		async () => {
+			const file = Bun.file(join(profile, "DevToolsActivePort"));
+			if (!(await file.exists())) return undefined;
+			const port = Number((await file.text()).split("\n")[0]);
+			return Number.isInteger(port) && port > 0 ? port : undefined;
+		},
+		checkBrowser,
+	);
+	const pageSocketUrl = await poll(
+		"a Chrome page",
+		async () => {
+			const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+			const targets: unknown = await response.json();
+			if (!Array.isArray(targets)) return undefined;
+			for (const target of targets) {
+				if (
+					typeof target === "object" &&
+					target !== null &&
+					"type" in target &&
+					target.type === "page" &&
+					"webSocketDebuggerUrl" in target &&
+					typeof target.webSocketDebuggerUrl === "string"
+				) {
+					return target.webSocketDebuggerUrl;
+				}
 			}
-		}
-		return undefined;
-	});
+			return undefined;
+		},
+		checkBrowser,
+	);
 
 	const page = connect(pageSocketUrl);
 	await page.send("Emulation.setDeviceMetricsOverride", {
@@ -246,10 +330,11 @@ try {
 	await page.send("Page.navigate", {
 		url: new URL(options.url, origin).href,
 	});
-	// Rendered means the document has content, fonts have loaded, and a frame
-	// has been painted since.
+	// Rendered means the document has content, no mermaid diagram is still
+	// loading, fonts have loaded, and a frame has been painted since.
 	const rendered = `(async () => {
 		if (!document.querySelector(".markdown-content > *")) return false;
+		if (document.querySelector(".mermaid-status")) return false;
 		await document.fonts.ready;
 		await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
 		return true;
@@ -266,7 +351,7 @@ try {
 				: undefined;
 		return value === true ? true : undefined;
 	};
-	await poll("the document to render", evaluateRendered);
+	await poll("the document to render", evaluateRendered, checkBrowser);
 	if (options.full) {
 		// The document scrolls inside the shell, not the page, so grow the
 		// viewport by the tallest scroll overflow instead of capturing beyond it.
@@ -284,7 +369,7 @@ try {
 			deviceScaleFactor: 1,
 			mobile: false,
 		});
-		await evaluateRendered();
+		await poll("the resized document", evaluateRendered, checkBrowser);
 	}
 	const { data } = await page.send("Page.captureScreenshot", { format: "png" });
 	if (typeof data !== "string") throw new Error("Chrome returned no image");
@@ -308,5 +393,6 @@ try {
 		await rm(workdir, { recursive: true, force: true });
 	} else {
 		await rm(profile, { recursive: true, force: true });
+		await rm(join(workdir, "data"), { recursive: true, force: true });
 	}
 }

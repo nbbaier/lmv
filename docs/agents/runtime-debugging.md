@@ -62,8 +62,10 @@ bun run screenshot --out /tmp/lmv.png
 ```
 
 The script starts lmv from source on a free port, drives headless Chrome over
-the DevTools protocol, waits until the document has rendered and fonts have
-loaded, writes a PNG, prints its path, and stops both processes. Arguments it
+the DevTools protocol, waits until the document and its mermaid diagrams have
+rendered and fonts have loaded, writes a PNG, prints its path, and stops both
+processes. With several files it opens the first one; your saved last document
+is neither used nor changed. Arguments it
 does not recognise are passed to lmv as inputs and options. Set `CHROME_BIN`
 when Chrome is not in a standard location. On failure it retains the server
 log and prints its path.
