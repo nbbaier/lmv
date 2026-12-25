@@ -13,6 +13,31 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
+## Running `gh` quickly
+
+- **Sandboxed shells**: `gh` reads `~/.config/gh` and needs network access, so it fails inside a command sandbox (`failed to load config: ... operation not permitted`). In a harness that sandboxes commands, request the unsandboxed run on the first `gh` call; do not try the sandboxed call first.
+- **Batch writes to review threads**: reply to and resolve every thread in one `gh api graphql` call with aliased mutations, so a round of review replies costs one command and one approval instead of one per comment:
+
+  ```bash
+  gh api graphql -f query='mutation {
+    r1: addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: "PRRT_...", body: "Fixed in abc1234."}) { comment { url } }
+    t1: resolveReviewThread(input: {threadId: "PRRT_..."}) { thread { isResolved } }
+    r2: addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: "PRRT_...", body: "Leaving as-is: ..."}) { comment { url } }
+  }'
+  ```
+
+- **Read threads once**: one query returns PR-level comments, review summaries, and inline threads with their ids and resolution state, replacing separate `gh pr view --json comments,reviews` and `gh api .../pulls/<n>/comments --paginate` calls:
+
+  ```bash
+  gh api graphql -f query='{ repository(owner: "<owner>", name: "<repo>") { pullRequest(number: <n>) {
+    comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } body url } }
+    reviews(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } state body url } }
+    reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line
+      comments(first: 50) { pageInfo { hasNextPage endCursor } nodes { author { login } body url } } } } } } }'
+  ```
+
+  The read is complete only when every `hasNextPage` is `false`. Otherwise fetch the rest of that connection with `after: "<endCursor>"`; for a thread's replies, query `node(id: "PRRT_...") { ... on PullRequestReviewThread { comments(first: 100, after: "<endCursor>") { ... } } }`.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_
