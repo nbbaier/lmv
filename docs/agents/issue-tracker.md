@@ -26,13 +26,17 @@ Infer the repo from `git remote -v`; `gh` does this automatically when run insid
   }'
   ```
 
-- **Read threads once**: one query returns thread ids, resolution state, and comments, replacing separate `gh pr view --json comments,reviews` and `gh api .../pulls/<n>/comments --paginate` calls:
+- **Read threads once**: one query returns PR-level comments, review summaries, and inline threads with their ids and resolution state, replacing separate `gh pr view --json comments,reviews` and `gh api .../pulls/<n>/comments --paginate` calls:
 
   ```bash
   gh api graphql -f query='{ repository(owner: "<owner>", name: "<repo>") { pullRequest(number: <n>) {
-    reviewThreads(first: 100) { nodes { id isResolved isOutdated path line
-      comments(first: 20) { nodes { author { login } body url } } } } } } }'
+    comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } body url } }
+    reviews(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } state body url } }
+    reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line
+      comments(first: 50) { pageInfo { hasNextPage endCursor } nodes { author { login } body url } } } } } } }'
   ```
+
+  The read is complete only when every `hasNextPage` is `false`. Otherwise fetch the rest of that connection with `after: "<endCursor>"`; for a thread's replies, query `node(id: "PRRT_...") { ... on PullRequestReviewThread { comments(first: 100, after: "<endCursor>") { ... } } }`.
 
 ## Pull requests as a triage surface
 
